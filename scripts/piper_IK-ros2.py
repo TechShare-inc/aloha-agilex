@@ -389,6 +389,7 @@ class RosOperator(Node):
     def _motion_allowed_locked(self, stamp):
         if self.inference_enabled and time.monotonic() >= self.heartbeat_deadline:
             self._hold_locked()
+            rclpy.logging.get_logger(f'piper_IK{self.args.index_name}').warning('IK hold: inference heartbeat deadline expired')
         return self.inference_enabled is not False and stamp >= self.session_stamp
 
     def inference_joint_callback(self, msg):
