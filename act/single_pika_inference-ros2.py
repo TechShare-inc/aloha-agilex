@@ -648,7 +648,12 @@ class RosOperator(Node):
         self.camera_depth_config_subscriber = [self.create_subscription(CameraInfo, self.args.camera_depth_config_topics[i], partial(self.camera_depth_config_callback, i), 1) for i in range(len(self.args.camera_depth_names))]
         self.camera_point_cloud_config_subscriber = [self.create_subscription(CameraInfo, self.args.camera_point_cloud_config_topics[i], partial(self.camera_point_cloud_config_callback, i), 1) for i in range(len(self.args.camera_point_cloud_names))]
 
-        self.arm_joint_state_ctrl_publisher = [self.create_publisher(JointState, self.args.arm_joint_state_ctrl_topics[i], 10) for i in range(len(self.args.arm_joint_state_ctrl_topics))]
+        self.gripper_feedback = deque(maxlen=1)
+        self.create_subscription(JointState, '/gripper/joint_state', self.gripper_feedback.append, 1)
+        joint_ctrl_topics = self.args.arm_joint_state_ctrl_topics or ['/joint_states']
+        if isinstance(joint_ctrl_topics, str):
+            joint_ctrl_topics = [joint_ctrl_topics]
+        self.arm_joint_state_ctrl_publisher = [self.create_publisher(JointState, topic, 10) for topic in joint_ctrl_topics]
         self.arm_end_pose_ctrl_publisher = [self.create_publisher(PoseStamped, self.args.arm_end_pose_ctrl_topics[i], 10) for i in range(len(self.args.arm_end_pose_ctrl_topics))]
         self.robot_base_vel_ctrl_publisher = self.create_publisher(Twist, self.args.robot_base_vel_ctrl_topic, 10)
 
@@ -760,10 +765,15 @@ class RosOperator(Node):
                     # print("inference_status:", inference_status, pre_inference_status)
                     if inference_status == -1:
                         if len(self.args.ckpt_dir) == 1:
-                            if self.args.initial_tcp_pose is not None:
-                                input("Press Enter to move to the initial TCP pose: ")
-                                gripper_angle = self.arm_end_pose_deques[0].right().pose.orientation.w
-                                self.arm_end_pose_ctrl([[*self.args.initial_tcp_pose, gripper_angle]])
+                            input("Press Enter to move to the initial joint configuration: ")
+                            if not self.gripper_feedback:
+                                print("Waiting for gripper width on /gripper/joint_state")
+                            while not self.gripper_feedback:
+                                if not rclpy.ok():
+                                    return
+                                ctrl_rate.sleep()
+                            gripper_width = self.gripper_feedback[-1].position[0]
+                            self.arm_joint_state_ctrl([[*self.args.initial_joint, gripper_width]])
                             input("Press Enter to start inference from the current pose: ")
                             pre_inference_status = -1
                             self.set_inference_status(0)
@@ -1485,9 +1495,9 @@ class RosOperator(Node):
 def get_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ckpt_dir', action='store', type=str, help='ckpt_dir', nargs='+', required=True)
-    parser.add_argument('--initial_tcp_pose', type=float, nargs=6,
-                        metavar=('X', 'Y', 'Z', 'ROLL', 'PITCH', 'YAW'),
-                        help='Initial TCP pose in the Piper FK frame (meters, radians)')
+    parser.add_argument('--initial_joint', type=float, nargs=6, default=[0.0] * 6,
+                        metavar=('J1', 'J2', 'J3', 'J4', 'J5', 'J6'),
+                        help='Initial Piper joint angles in radians (default: all zero)')
     parser.add_argument('--max_publish_step', action='store', type=int, help='max_publish_step', default=10000,
                         required=False)
     parser.add_argument('--ckpt_name', action='store', type=str, help='ckpt_name', default='policy_best.ckpt',
