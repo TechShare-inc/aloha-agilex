@@ -77,10 +77,12 @@ class BlockingDeque:
             item = self.deque[0]
             return item
 
-    def right(self):
+    def right(self, stopping=None):
         with self.not_empty:
             while len(self.deque) == 0:
-                self.not_empty.wait()
+                if stopping is not None and stopping.is_set():
+                    return None
+                self.not_empty.wait(None if stopping is None else 0.05)
             item = self.deque[-1]
             return item
 
@@ -675,6 +677,7 @@ class RosOperator(Node):
         self.arm_joint_state_ctrl_history_list = []
 
         self.arm_end_pose_ctrl_thread = None
+        self.pose_tick = threading.Event()
         self.arm_end_pose_ctrl_thread_return_lock = threading.Lock()
         self.arm_end_pose_ctrl_thread_return_lock.acquire()
 
@@ -721,6 +724,7 @@ class RosOperator(Node):
     def stop_motion(self):
         self.stopping.set()
         with self.motion_lock:
+            self.pose_tick.set()
             if not self.motion_requested:
                 return
             future = self.ik_control.call_async(SetBool.Request(data=False))
@@ -799,7 +803,7 @@ class RosOperator(Node):
         category = None
 
         with torch.inference_mode():
-            while rclpy.ok():
+            while rclpy.ok() and not self.stopping.is_set():
 
                 t = 0
                 max_t = 0
@@ -812,7 +816,7 @@ class RosOperator(Node):
                                     (self.args.robot_base_dim if self.args.use_robot_base > 1 else 0)
                     all_time_actions = np.zeros([self.args.max_publish_step, self.args.max_publish_step + self.args.chunk_size, state_dim])
 
-                while t < self.args.max_publish_step and rclpy.ok():
+                while t < self.args.max_publish_step and rclpy.ok() and not self.stopping.is_set():
                     inference_status = self.get_inference_status()
                     # print("inference_status:", inference_status, pre_inference_status)
                     if inference_status == -1:
@@ -969,6 +973,8 @@ class RosOperator(Node):
                             action_robot_base = raw_action[:self.args.robot_base_dim]
                             action_robot_base = post_process(stats, "robot_base", self.args.qpos_norm_mode, is_action=True, data=action_robot_base)
                             self.robot_base_vel_ctrl(action_robot_base)
+                    if self.stopping.is_set():
+                        return
                     print("t:", t)
                     t += 1
 
@@ -1306,12 +1312,14 @@ class RosOperator(Node):
 
     def arm_end_pose_ctrl_linear_interpolation(self, end_poses, calc_step):
         if len(self.last_ctrl_arm_end_poses) == 0:
-            last_ctrl_end_pose = np.concatenate([
-                np.array([self.arm_end_pose_deques[i].right().pose.position.x, self.arm_end_pose_deques[i].right().pose.position.y,
-                          self.arm_end_pose_deques[i].right().pose.position.z,
-                          self.arm_end_pose_deques[i].right().pose.orientation.x, self.arm_end_pose_deques[i].right().pose.orientation.y,
-                          self.arm_end_pose_deques[i].right().pose.orientation.z, self.arm_end_pose_deques[i].right().pose.orientation.w])
-                for i in range(len(self.args.arm_end_pose_names))], axis=0)
+            poses = []
+            for queue in self.arm_end_pose_deques:
+                sample = queue.right(self.stopping)
+                if sample is None:
+                    return
+                pos, rot = sample.pose.position, sample.pose.orientation
+                poses.append([pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w])
+            last_ctrl_end_pose = np.concatenate(poses)
         else:
             last_ctrl_end_pose = np.concatenate(
                 [np.array(end_poses) for end_poses in self.last_ctrl_arm_end_poses[-1]], axis=0)
@@ -1326,8 +1334,6 @@ class RosOperator(Node):
             step = max([step_grasp, step_position])
         else:
             step = 10
-        rate = self.create_rate(hz)
-
         ctrl_traj_xyzg = []
         ctrl_traj_xyzw = []
         for i in range(len(self.args.arm_end_pose_names)):
@@ -1339,18 +1345,26 @@ class RosOperator(Node):
             traj_xyzw = [geometric_slerp(np.array(last_ctrl_end_pose_xyzw), np.array(ctrl_end_pose_xyzw), (j+1) / step) for j in range(step)]
             ctrl_traj_xyzg.append(traj_xyzg)
             ctrl_traj_xyzw.append(traj_xyzw)
-        for i in range(step):
-            if self.arm_end_pose_ctrl_thread_return_lock.acquire(False):
+        with self.motion_lock:
+            if self.stopping.is_set():
                 return
-            ctrl_end_poses = []
-            for j in range(len(self.args.arm_end_pose_names)):
-                ctrl_rpy = euler_from_quaternion([ctrl_traj_xyzw[j][i][0], ctrl_traj_xyzw[j][i][1], ctrl_traj_xyzw[j][i][2], ctrl_traj_xyzw[j][i][3]])
-                ctrl_end_pose = [ctrl_traj_xyzg[j][i][0], ctrl_traj_xyzg[j][i][1], ctrl_traj_xyzg[j][i][2],
-                                 ctrl_rpy[0], ctrl_rpy[1], ctrl_rpy[2],
-                                 ctrl_traj_xyzg[j][i][3]]
-                ctrl_end_poses.append(ctrl_end_pose)
-            self.arm_end_pose_ctrl(ctrl_end_poses)
-            rate.sleep()
+            self.pose_tick.clear()
+            timer = self.create_timer(1 / hz, self.pose_tick.set)
+        try:
+            for i in range(step):
+                if self.stopping.is_set() or self.arm_end_pose_ctrl_thread_return_lock.acquire(False):
+                    return
+                ctrl_end_poses = []
+                for j in range(len(self.args.arm_end_pose_names)):
+                    ctrl_rpy = euler_from_quaternion(ctrl_traj_xyzw[j][i])
+                    xyzg = ctrl_traj_xyzg[j][i]
+                    ctrl_end_poses.append([*xyzg[:3], *ctrl_rpy, xyzg[3]])
+                with self.motion_lock:
+                    self.arm_end_pose_ctrl(ctrl_end_poses)
+                self.pose_tick.wait()
+                self.pose_tick.clear()
+        finally:
+            self.destroy_timer(timer)
 
     def arm_end_pose_ctrl_linear_interpolation_thread(self, end_poses, block, calc_step):
         if self.arm_end_pose_ctrl_thread is not None:
@@ -1359,9 +1373,12 @@ class RosOperator(Node):
             self.arm_end_pose_ctrl_thread.join()
             self.arm_end_pose_ctrl_thread_return_lock.acquire(False)
             self.arm_end_pose_ctrl_thread = None
-        self.arm_end_pose_ctrl_thread = threading.Thread(target=self.arm_end_pose_ctrl_linear_interpolation,
-                                                         args=(end_poses, calc_step))
-        self.arm_end_pose_ctrl_thread.start()
+        with self.motion_lock:
+            if self.stopping.is_set():
+                return
+            self.arm_end_pose_ctrl_thread = threading.Thread(target=self.arm_end_pose_ctrl_linear_interpolation,
+                                                             args=(end_poses, calc_step))
+            self.arm_end_pose_ctrl_thread.start()
         if block:
             self.arm_end_pose_ctrl_thread.join()
 
@@ -1763,6 +1780,9 @@ def run_inference(args):
             try:
                 ros_operator.stop_motion()
             finally:
+                worker = ros_operator.arm_end_pose_ctrl_thread
+                if worker is not None:
+                    worker.join()
                 ros_operator.destroy_node()
                 rclpy.try_shutdown()
 

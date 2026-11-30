@@ -81,6 +81,7 @@ class StopTest(unittest.TestCase):
     def test_control_c_during_initial_move(self):
         node = object.__new__(act.RosOperator)
         node.stopping, node.motion_lock = threading.Event(), threading.Lock()
+        node.pose_tick, node.arm_end_pose_ctrl_thread = threading.Event(), None
         node.motion_requested = True
         node.ik_control, node.get_logger, node.destroy_node = MagicMock(), MagicMock(), MagicMock()
         act.SetBool.Request.side_effect = lambda data: SimpleNamespace(data=data)
@@ -102,11 +103,58 @@ class StopTest(unittest.TestCase):
     def test_stop_before_first_enter_does_not_move_arm(self):
         node = object.__new__(act.RosOperator)
         node.stopping, node.motion_lock = threading.Event(), threading.Lock()
+        node.pose_tick = threading.Event()
         node.motion_requested = False
         node.ik_control = MagicMock()
         node.stop_motion()
         node.ik_control.call_async.assert_not_called()
         self.assertEqual(self.commands, [])
+
+    def test_pose_worker_stops_before_node_destruction(self):
+        target = [[0.2, 0.1, 0.3, 0., 0., 0., 0.7]]
+        for phase in ("before_timer", "waiting_for_tick", "waiting_for_fk"):
+            with self.subTest(phase=phase):
+                node = object.__new__(act.RosOperator)
+                node.args = SimpleNamespace(arm_end_pose_names=["piper"], arm_end_pose_dim=7,
+                                            preemptive_publishing=False)
+                node.stopping, node.motion_lock = threading.Event(), threading.Lock()
+                node.pose_tick, node.arm_end_pose_ctrl_thread = threading.Event(), None
+                node.arm_end_pose_ctrl_thread_return_lock = threading.Lock()
+                node.arm_end_pose_ctrl_thread_return_lock.acquire()
+                node.motion_requested = False
+                node.last_ctrl_arm_end_poses = [] if phase == "waiting_for_fk" else [target]
+                node.arm_end_pose_deques = [act.BlockingDeque()]
+                node.create_timer, node.destroy_timer = MagicMock(), MagicMock()
+                reached = threading.Event()
+
+                def slerp(*args):
+                    if phase == "before_timer":
+                        reached.set()
+                        if not node.stopping.wait(2):
+                            raise TimeoutError("expected stop during interpolation setup")
+                    return [0., 0., 0., 1.]
+
+                node.arm_end_pose_ctrl = MagicMock(side_effect=lambda _: reached.set())
+                def spin(_):
+                    node.arm_end_pose_ctrl_linear_interpolation_thread(target, False, False)
+                    if phase != "waiting_for_fk":
+                        self.assertTrue(reached.wait(2))
+                    raise KeyboardInterrupt
+
+                node.destroy_node = lambda: self.assertFalse(node.arm_end_pose_ctrl_thread.is_alive())
+                with patch.object(act, "geometric_slerp", side_effect=slerp), \
+                        patch.object(act, "RosOperator", return_value=node), \
+                        patch.object(act.rclpy, "spin", side_effect=spin):
+                    act.run_inference(None)
+                if phase == "waiting_for_tick":
+                    node.create_timer.assert_called_once_with(1 / 200, node.pose_tick.set)
+                    node.destroy_timer.assert_called_once_with(node.create_timer.return_value)
+                    node.arm_end_pose_ctrl.assert_called_once()
+                else:
+                    node.create_timer.assert_not_called()
+                    node.arm_end_pose_ctrl.assert_not_called()
+                node.arm_end_pose_ctrl_linear_interpolation_thread(target, False, False)
+                self.assertIsNone(node.arm_end_pose_ctrl_thread)
 
     def test_start_requires_updated_ik(self):
         node = object.__new__(act.RosOperator)
