@@ -12,6 +12,10 @@ import cv2
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Header
+from builtin_interfaces.msg import Time
+from std_srvs.srv import SetBool
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from sensor_msgs.msg import JointState
 from geometry_msgs.msg import PoseStamped
 # from data_msgs.msg import ArmControlStatus
@@ -19,6 +23,10 @@ import argparse
 from ament_index_python.packages import get_package_share_directory
 import ast
 import threading
+import time
+
+HEARTBEAT_TIMEOUT = 0.30  # seconds, measured on the IK host
+FEEDBACK_MAX_AGE = 0.25
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
@@ -315,6 +323,13 @@ class RosOperator(Node):
         self.last_ctrl_arm_joint_state = None
         self.arm_joint_state = None
         self.publish_lock = threading.Lock()
+        # None preserves ordinary IK use until a Pika inference session takes control.
+        self.inference_enabled = None
+        self.heartbeat_deadline = 0.0
+        self.session_stamp = 0
+        self.gripper_width = None
+        self.joint_feedback_time = self.gripper_feedback_time = -math.inf
+        self.hold_pending = False
         self.publish_thread = None
         self.sol_q = None
         self.msg = None
@@ -333,41 +348,110 @@ class RosOperator(Node):
         joint_state_msg.effort = [float(1) for v in joint_state]
         self.arm_joint_state_publisher.publish(joint_state_msg)
 
-    def arm_joint_state_ctrl_linear_interpolation(self, joint_state):
-        if self.last_ctrl_arm_joint_state is None:
-            self.last_ctrl_arm_joint_state = self.arm_joint_state
-        joint_state_diff = max(abs(self.last_ctrl_arm_joint_state - joint_state[:6]))
+    def _hold_locked(self):
+        self.inference_enabled = False
+        self.msg = self.sol_q = self.xyzrpy = None
+        self.last_ctrl_arm_joint_state = None
+        self.hold_pending = True
+        self._publish_hold_locked()
+
+    def _publish_hold_locked(self):
+        # Never substitute zero angles or the last commanded pose for feedback.
+        if time.monotonic() - self.joint_feedback_time > FEEDBACK_MAX_AGE or self.gripper_width is None:
+            return
+        self.arm_joint_state_ctrl([*self.arm_joint_state, self.gripper_width])
+        self.hold_pending = False
+
+    def set_inference_enabled(self, request, response):
+        with self.publish_lock:
+            if request.data:
+                if self.inference_enabled or self.hold_pending:
+                    response.message = 'An inference session or hold is already active'
+                    return response
+                if time.monotonic() - min(self.joint_feedback_time, self.gripper_feedback_time) > FEEDBACK_MAX_AGE:
+                    response.message = 'Fresh Piper joint angles and Pika gripper width required'
+                    return response
+                self.msg = self.sol_q = self.xyzrpy = self.last_ctrl_arm_joint_state = None
+                self.session_stamp = self.get_clock().now().nanoseconds
+                self.inference_enabled = True
+                self.heartbeat_deadline = time.monotonic() + HEARTBEAT_TIMEOUT
+            elif self.inference_enabled:
+                self._hold_locked()
+            response.success = not self.hold_pending
+            response.message = 'OK' if response.success else 'Stopped issuing targets; waiting for fresh feedback to hold'
+        return response
+
+    def heartbeat_callback(self, msg):
+        stamp = rclpy.time.Time.from_msg(msg).nanoseconds
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        with self.publish_lock:
+            if self.inference_enabled and 0 <= age < HEARTBEAT_TIMEOUT and self._motion_allowed_locked(stamp):
+                self.heartbeat_deadline = time.monotonic() + HEARTBEAT_TIMEOUT - age
+
+    def _motion_allowed_locked(self, stamp):
+        if self.inference_enabled and time.monotonic() >= self.heartbeat_deadline:
+            self._hold_locked()
+        return self.inference_enabled is not False and stamp >= self.session_stamp
+
+    def inference_joint_callback(self, msg):
+        with self.publish_lock:
+            stamp = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+            if self.inference_enabled and self._motion_allowed_locked(stamp):
+                self.arm_joint_state_publisher.publish(msg)
+
+    def arm_joint_state_ctrl_linear_interpolation(self, joint_state, stamp):
+        with self.publish_lock:
+            if not self._motion_allowed_locked(stamp):
+                return False
+            start = self.last_ctrl_arm_joint_state
+            if start is None:
+                start = self.arm_joint_state
+        joint_state_diff = max(abs(start - joint_state[:6]))
         if joint_state_diff > 30.0 / 180 * 3.1415926:
             print("max_diff:", joint_state_diff / 3.1415926 * 180)
             step = int(joint_state_diff / (1.0 / 180 * 3.1415926))
-            hz = 200
-            rate = self.create_rate(hz)
-            joint_state_list = np.linspace(self.last_ctrl_arm_joint_state, joint_state[:6], step + 1)
+            joint_state_list = np.linspace(start, joint_state[:6], step + 1)
             for i in range(1, len(joint_state_list)):
                 joint_state_inter = joint_state_list[i].tolist()
                 if len(joint_state) > 6:
-                    joint_state_inter = joint_state_list[i].tolist()
                     joint_state_inter.append(joint_state[-1])
-                self.arm_joint_state_ctrl(np.array(joint_state_inter))
-                rate.sleep()
-            return
+                with self.publish_lock:
+                    if not self._motion_allowed_locked(stamp):
+                        return False
+                    self.arm_joint_state_ctrl(np.array(joint_state_inter))
+                time.sleep(1 / 200)
         else:
-            self.arm_joint_state_ctrl(joint_state)
+            with self.publish_lock:
+                if not self._motion_allowed_locked(stamp):
+                    return False
+                self.arm_joint_state_ctrl(joint_state)
+        return True
 
     def arm_joint_state_callback(self, msg):
-        self.arm_joint_state = np.array(msg.position[:6])
+        if len(msg.position) >= 6 and all(math.isfinite(q) for q in msg.position[:6]):
+            with self.publish_lock:
+                self.arm_joint_state = np.array(msg.position[:6])
+                age = (self.get_clock().now() - rclpy.time.Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
+                self.joint_feedback_time = time.monotonic() - age if age >= 0 else -math.inf
+
+    def gripper_callback(self, msg):
+        if msg.position and math.isfinite(msg.position[0]):
+            with self.publish_lock:
+                self.gripper_width = msg.position[0]
+                self.gripper_feedback_time = time.monotonic()
 
     def publishing(self):
-        rate = self.create_rate(50)
         while rclpy.ok():
-            self.publish_lock.acquire() 
-            msg, sol_q, xyzrpy = self.msg, self.sol_q, self.xyzrpy
-            self.publish_lock.release() 
-            if msg is not None and (rclpy.time.Time.from_msg(self.get_clock().now().to_msg()).nanoseconds / 1e9) - (rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds / 1e9) > 1.0: 
-                msg = None
-                self.last_ctrl_arm_joint_state = None
+            with self.publish_lock:
+                if self.hold_pending:
+                    self._publish_hold_locked()
+                self._motion_allowed_locked(self.session_stamp)
+                msg, sol_q, xyzrpy = self.msg, self.sol_q, self.xyzrpy
+                if msg is not None and (self.get_clock().now() - rclpy.time.Time.from_msg(msg.header.stamp)).nanoseconds > 1_000_000_000:
+                    msg = None
+                    self.last_ctrl_arm_joint_state = None
             if msg is None or sol_q is None or xyzrpy is None:
-                rate.sleep()
+                time.sleep(1 / 50)
                 continue
             count = 0
             if self.args.lift:
@@ -378,7 +462,9 @@ class RosOperator(Node):
                 joint_state_msg.header.stamp = self.get_clock().now().to_msg()
                 joint_state_msg.name = [f'joint1']
                 joint_state_msg.position = joint_position
-                self.lift_publisher.publish(joint_state_msg)
+                with self.publish_lock:
+                    if self._motion_allowed_locked(rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds):
+                        self.lift_publisher.publish(joint_state_msg)
                 count += 1
 
             joint_position = []
@@ -399,7 +485,9 @@ class RosOperator(Node):
                 # joint_state_msg.position.append(-msg.pose.orientation.w / 2.0)
                 joint_state_msg.position.append(msg.pose.orientation.w)
             # self.arm_joint_state_publisher.publish(joint_state_msg)
-            self.arm_joint_state_ctrl_linear_interpolation(np.array(joint_state_msg.position))
+            if not self.arm_joint_state_ctrl_linear_interpolation(
+                    np.array(joint_state_msg.position), rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds):
+                continue
 
             xyzrpy = self.arm_ik.get_pose(sol_q[:6+(1 if self.args.lift else 0)])
 
@@ -445,9 +533,13 @@ class RosOperator(Node):
                 end_pose_msg.pose.orientation.z = z
                 end_pose_msg.pose.orientation.w = w
                 self.arm_receive_end_pose_publisher.publish(end_pose_msg)
-            rate.sleep()
+            time.sleep(1 / 50)
 
     def arm_end_pose_callback(self, msg):
+        stamp = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+        with self.publish_lock:
+            if not self._motion_allowed_locked(stamp):
+                return
         if self.last_ctrl_arm_joint_state is None and self.arm_joint_state is None:
             print("check joint_state topic")
             return
@@ -479,9 +571,9 @@ class RosOperator(Node):
             # status_msg = ArmControlStatus()
             # status_msg.over_limit = False
             # self.arm_control_status_publisher.publish(status_msg)
-            self.publish_lock.acquire()
-            self.msg, self.sol_q, self.xyzrpy = msg, sol_q, xyzrpy
-            self.publish_lock.release()
+            with self.publish_lock:
+                if self._motion_allowed_locked(stamp):
+                    self.msg, self.sol_q, self.xyzrpy = msg, sol_q, xyzrpy
         # else:
         #     status_msg = ArmControlStatus()
         #     status_msg.over_limit = True
@@ -490,7 +582,13 @@ class RosOperator(Node):
     def init_ros(self):
         #  /piper_FK/urdf_end_pose  /piper_IK/ctrl_end_pose
         self.arm_end_pose_subscriber = self.create_subscription(PoseStamped, f'/piper_IK{self.args.index_name}/ctrl_end_pose', self.arm_end_pose_callback, 1)
-        self.arm_joint_state_subscriber = self.create_subscription(JointState, f'/joint_states_single{self.args.index_name}', self.arm_joint_state_callback, 1)
+        # A running IK solve must not block cancellation or fresh joint feedback.
+        control_group = MutuallyExclusiveCallbackGroup()
+        self.arm_joint_state_subscriber = self.create_subscription(JointState, f'/joint_states_single{self.args.index_name}', self.arm_joint_state_callback, 1, callback_group=control_group)
+        self.create_subscription(JointState, '/gripper/joint_state', self.gripper_callback, 1, callback_group=control_group)
+        self.create_service(SetBool, '~/inference_enabled', self.set_inference_enabled, callback_group=control_group)
+        self.create_subscription(Time, '~/inference_heartbeat', self.heartbeat_callback, 1, callback_group=control_group)
+        self.create_subscription(JointState, f'/joint_states{self.args.index_name}/inference_target', self.inference_joint_callback, 1, callback_group=control_group)
         self.arm_joint_state_publisher = self.create_publisher(JointState, f'/joint_states{self.args.index_name}', 1)
         self.arm_end_pose_orient_publisher = self.create_publisher(PoseStamped, f'/piper_IK{self.args.index_name}/urdf_end_pose_orient', 1)
         # self.arm_control_status_publisher = self.create_publisher(ArmControlStatus, f'/arm_control_status{self.args.index_name}', 1)
@@ -522,7 +620,7 @@ def main():
     args = get_arguments()
     rclpy.init()
     ros_operator = RosOperator(args)
-    rclpy.spin(ros_operator)
+    rclpy.spin(ros_operator, executor=MultiThreadedExecutor(num_threads=2))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ from collections import deque
 from transformers import BertTokenizer, BertModel
 import rclpy
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
+from std_srvs.srv import SetBool
+from builtin_interfaces.msg import Time
 from std_msgs.msg import Header, String
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import JointState, Image, CameraInfo
@@ -653,7 +656,8 @@ class RosOperator(Node):
         joint_ctrl_topics = self.args.arm_joint_state_ctrl_topics or ['/joint_states']
         if isinstance(joint_ctrl_topics, str):
             joint_ctrl_topics = [joint_ctrl_topics]
-        self.arm_joint_state_ctrl_publisher = [self.create_publisher(JointState, topic, 10) for topic in joint_ctrl_topics]
+        # The IK node is the sole writer to the driver for both stages (including homing).
+        self.arm_joint_state_ctrl_publisher = [self.create_publisher(JointState, topic + '/inference_target', 1) for topic in joint_ctrl_topics]
         self.arm_end_pose_ctrl_publisher = [self.create_publisher(PoseStamped, self.args.arm_end_pose_ctrl_topics[i], 10) for i in range(len(self.args.arm_end_pose_ctrl_topics))]
         self.robot_base_vel_ctrl_publisher = self.create_publisher(Twist, self.args.robot_base_vel_ctrl_topic, 10)
 
@@ -677,8 +681,56 @@ class RosOperator(Node):
         self.last_ctrl_arm_end_poses = []
         self.arm_end_pose_ctrl_history_list = []
 
-        self.model_inference_thread = threading.Thread(target=self.model_inference)
+        self.stopping = threading.Event()
+        self.motion_lock = threading.Lock()
+        self.motion_requested = False
+        self.motion_active = False
+        self.ik_control = self.create_client(SetBool, '/piper_IK/inference_enabled')
+        self.heartbeat = self.create_publisher(Time, '/piper_IK/inference_heartbeat', 1)
+        self.model_inference_thread = threading.Thread(target=self.model_inference, daemon=True)
+        self.create_timer(0.05, self.send_heartbeat)
         self.model_inference_thread.start()
+
+    def send_heartbeat(self):
+        if self.motion_active and not self.stopping.is_set() and self.model_inference_thread.is_alive():
+            self.heartbeat.publish(self.get_clock().now().to_msg())
+
+    def begin_motion(self):
+        if self.motion_active:
+            return not self.stopping.is_set()
+        if not self.ik_control.wait_for_service(timeout_sec=2.0):
+            self.get_logger().error('Updated IK stop service unavailable; no command sent')
+            return False
+        with self.motion_lock:
+            if self.stopping.is_set():
+                return False
+            self.motion_requested = True
+            future = self.ik_control.call_async(SetBool.Request(data=True))
+        ready = threading.Event()
+        future.add_done_callback(lambda _: ready.set())
+        while not ready.wait(0.05):
+            if self.stopping.is_set() or not rclpy.ok():
+                return False
+        response = future.result()
+        self.motion_active = response.success
+        if not response.success:
+            self.motion_requested = False
+            self.get_logger().error(response.message)
+        return response.success and not self.stopping.is_set()
+
+    def stop_motion(self):
+        self.stopping.set()
+        with self.motion_lock:
+            if not self.motion_requested:
+                return
+            future = self.ik_control.call_async(SetBool.Request(data=False))
+        rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
+        if not future.done() or future.cancelled() or future.exception() is not None:
+            self.get_logger().error('IK hold not acknowledged; physical standstill is unconfirmed')
+        elif not future.result().success:
+            self.get_logger().error(f'IK hold not confirmed: {future.result().message}')
+        else:
+            self.get_logger().info('IK cancelled; measured-position hold command issued')
 
     def model_inference(self):
         global inference_lock
@@ -773,6 +825,8 @@ class RosOperator(Node):
                                     return
                                 ctrl_rate.sleep()
                             gripper_width = self.gripper_feedback[-1].position[0]
+                            if not self.begin_motion():
+                                return
                             self.arm_joint_state_ctrl([[*self.args.initial_joint, gripper_width]])
                             input("Press Enter to start inference from the current pose: ")
                             pre_inference_status = -1
@@ -786,6 +840,8 @@ class RosOperator(Node):
                         break
                     else:
                         if pre_inference_status != inference_status:
+                            if not self.begin_motion():
+                                return
                             if self.args.use_arm_end_pose > 1:
                                 start_poses = []
                                 for pose_queue in self.arm_end_pose_deques:
@@ -1104,6 +1160,8 @@ class RosOperator(Node):
         return coeffs
 
     def arm_joint_state_ctrl(self, joint_states):
+        if self.stopping.is_set():
+            return
         joint_state_msg = JointState()
         joint_state_msg.header = Header()
         joint_state_msg.header.stamp = self.get_clock().now().to_msg()
@@ -1220,6 +1278,8 @@ class RosOperator(Node):
             self.arm_joint_state_ctrl_thread.join()
 
     def arm_end_pose_ctrl(self, end_poses):
+        if self.stopping.is_set():
+            return
         # print("left:", left)
         # print("right:", right)
         end_pose_msg = PoseStamped()
@@ -1690,11 +1750,25 @@ def get_arguments():
     return args
 
 
-def main():
-    args = get_arguments()
-    rclpy.init()
+def run_inference(args):
+    # Keep the ROS context alive on Ctrl+C until IK has acknowledged cancellation.
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.SIGTERM)
     ros_operator = RosOperator(args)
-    rclpy.spin(ros_operator)
+    try:
+        rclpy.spin(ros_operator)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if rclpy.ok():
+            try:
+                ros_operator.stop_motion()
+            finally:
+                ros_operator.destroy_node()
+                rclpy.try_shutdown()
+
+
+def main():
+    run_inference(get_arguments())
 
 
 if __name__ == '__main__':
