@@ -760,6 +760,10 @@ class RosOperator(Node):
                     # print("inference_status:", inference_status, pre_inference_status)
                     if inference_status == -1:
                         if len(self.args.ckpt_dir) == 1:
+                            if self.args.initial_tcp_pose is not None:
+                                input("Press Enter to move to the initial TCP pose: ")
+                                gripper_angle = self.arm_end_pose_deques[0].right().pose.orientation.w
+                                self.arm_end_pose_ctrl([[*self.args.initial_tcp_pose, gripper_angle]])
                             input("Press Enter to start inference from the current pose: ")
                             pre_inference_status = -1
                             self.set_inference_status(0)
@@ -1481,6 +1485,9 @@ class RosOperator(Node):
 def get_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ckpt_dir', action='store', type=str, help='ckpt_dir', nargs='+', required=True)
+    parser.add_argument('--initial_tcp_pose', type=float, nargs=6,
+                        metavar=('X', 'Y', 'Z', 'ROLL', 'PITCH', 'YAW'),
+                        help='Initial TCP pose in the Piper FK frame (meters, radians)')
     parser.add_argument('--max_publish_step', action='store', type=int, help='max_publish_step', default=10000,
                         required=False)
     parser.add_argument('--ckpt_name', action='store', type=str, help='ckpt_name', default='policy_best.ckpt',
