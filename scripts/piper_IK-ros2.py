@@ -142,7 +142,7 @@ class Arm_IK:
         self.vis.initViewer(open=True)
         self.vis.loadViewerModel("pinocchio")
         self.vis.displayFrames(True, frame_ids=[113, 114], axis_length=0.15, axis_width=5)
-        self.vis.display(pin.neutral(self.reduced_robot.model))
+        self.vis.viewer["pinocchio"].set_property("visible", False)
 
         # Enable the display of end effector target frames with short axis lengths and greater width.
         frame_viz_names = ['ee_target']
@@ -244,8 +244,6 @@ class Arm_IK:
             self.init_data = motorstate
         self.opti.set_initial(self.var_q, self.init_data)
 
-        self.vis.viewer['ee_target'].set_transform(target_pose)     # for visualization
-
         self.opti.set_value(self.param_tf, target_pose)
         # self.opti.set_value(self.var_q_last, self.init_data) # for smooth
 
@@ -264,8 +262,6 @@ class Arm_IK:
             else:
                 self.init_data = sol_q
             self.history_data = sol_q
-
-            self.vis.display(sol_q)  # for visualization
 
             if motorV is not None:
                 v = motorV * 0.0
@@ -334,6 +330,8 @@ class RosOperator(Node):
         self.sol_q = None
         self.msg = None
         self.xyzrpy = None
+        self.display_target = None
+        self.display_lift_position = None
         self.arm_ik = Arm_IK(args)
         self.init_ros()
 
@@ -439,6 +437,33 @@ class RosOperator(Node):
             with self.publish_lock:
                 self.gripper_width = msg.position[0]
                 self.gripper_feedback_time = time.monotonic()
+
+    def display_lift_callback(self, msg):
+        if len(msg.position) and math.isfinite(msg.position[0]):
+            self.display_lift_position = msg.position[0]
+
+    def update_meshcat(self):
+        # Keep all viewer I/O off the IK and stop/heartbeat callbacks.
+        vis = self.arm_ik.vis
+        last_target = None
+        visible = False
+        while rclpy.ok():
+            time.sleep(0.1)
+            target = self.display_target
+            if target is not last_target:
+                vis.viewer["ee_target"].set_transform(target)
+                last_target = target
+            joints = self.arm_joint_state  # Feedback replaces the whole array on each sample.
+            if joints is None:
+                continue
+            if self.args.lift:
+                if self.display_lift_position is None:
+                    continue
+                joints = np.r_[self.display_lift_position, joints]
+            vis.display(joints)
+            if not visible:
+                vis.viewer["pinocchio"].set_property("visible", True)
+                visible = True
 
     def publishing(self):
         while rclpy.ok():
@@ -555,6 +580,7 @@ class RosOperator(Node):
                 pin.Quaternion(q[3], q[0], q[1], q[2]),
                 np.array([msg.pose.position.x, msg.pose.position.y, msg.pose.position.z]),
             )
+        self.display_target = target.homogeneous.copy()
         sol_q, tau_ff, get_result = self.arm_ik.ik_fun(target.homogeneous, msg.pose.orientation.w)
         if get_result:
             xyzrpy = self.arm_ik.get_pose(sol_q[:6+(1 if self.args.lift else 0)])
@@ -596,7 +622,9 @@ class RosOperator(Node):
             self.arm_end_pose_publisher = self.create_publisher(PoseStamped, f'/piper_IK{self.args.index_name}/urdf_end_pose', 1)
             self.arm_receive_end_pose_publisher = self.create_publisher(PoseStamped, f'/piper_IK{self.args.index_name}/receive_end_pose_orient', 1)
         if self.args.lift:
+            self.create_subscription(JointState, '/joint_states_single_lift', self.display_lift_callback, 1)
             self.lift_publisher = self.create_publisher(JointState, f'/joint_states_lift', queue_size=1)
+        threading.Thread(target=self.update_meshcat, daemon=True).start()
         self.publish_thread = threading.Thread(target=self.publishing)
         self.publish_thread.start()
 
