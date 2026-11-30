@@ -25,7 +25,7 @@ import ast
 import threading
 import time
 
-HEARTBEAT_TIMEOUT = 0.30  # seconds, measured on the IK host
+HEARTBEAT_TIMEOUT = 3.0  # seconds, measured on the IK host
 FEEDBACK_MAX_AGE = 0.25
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
