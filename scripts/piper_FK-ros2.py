@@ -173,7 +173,7 @@ class RosOperator(Node):
     def init_ros(self):
         if self.args.lift:
             self.lift_subscriber = self.create_subscription(JointState, f'/joint_states_single_lift', self.lift_callback, 1)
-        self.arm_joint_state_subscriber = self.create_subscription(JointState, f'/joint_states_single{self.args.index_name}', self.arm_joint_state_callback, 1)
+        self.arm_joint_state_subscriber = self.create_subscription(JointState, self.args.joint_state_topic, self.arm_joint_state_callback, 1)
         self.arm_end_pose_publisher = self.create_publisher(PoseStamped, f'/piper_FK{self.args.index_name}/urdf_end_pose', 1)
         self.arm_end_pose_orient_publisher = self.create_publisher(PoseStamped, f'/piper_FK{self.args.index_name}/urdf_end_pose_orient', 1)
 
@@ -184,6 +184,8 @@ def get_arguments():
                         default=False, required=False)
     parser.add_argument('--index_name', action='store', type=str, help='index_name',
                         default="", required=False)
+    parser.add_argument('--joint_state_topic', action='store', type=str, help='joint_state_topic',
+                        default='/joint_states_single', required=False)
     parser.add_argument('--gripper_xyzrpy', action='store', nargs='+', type=float, help='gripper_xyzrpy',
                         default=[0.19, 0, 0, 0, 0, 0], required=False)
     # args = parser.parse_args()

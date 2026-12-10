@@ -3,7 +3,13 @@ import numpy as np
 import os
 import pickle
 import argparse
+import datetime
+import json
 import matplotlib.pyplot as plt
+import platform
+import socket
+import sys
+import time
 from copy import deepcopy
 from tqdm import tqdm
 from utils import load_data  # data functions
@@ -14,28 +20,100 @@ import math
 import IPython
 e = IPython.embed
 
-import sys
 sys.path.append("./")
 
 
+def write_run_metadata(args, started_at, started_monotonic, status,
+                       finished_at=None, best_epoch=None, best_loss=None,
+                       error=None):
+    metadata = {
+        "status": status,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_seconds": (
+            round(time.monotonic() - started_monotonic, 3)
+            if finished_at is not None else None
+        ),
+        "command": [sys.executable, *sys.argv],
+        "working_directory": os.getcwd(),
+        "args": vars(args),
+        "result": {
+            "best_epoch": best_epoch,
+            "best_val_loss": best_loss,
+        },
+        "environment": {
+            "hostname": socket.gethostname(),
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "python_executable": sys.executable,
+            "conda_default_env": os.environ.get("CONDA_DEFAULT_ENV"),
+            "torch_version": torch.__version__,
+            "cuda_available": torch.cuda.is_available(),
+            "torch_cuda_version": torch.version.cuda,
+            "cudnn_version": torch.backends.cudnn.version(),
+            "gpu_count": torch.cuda.device_count(),
+            "gpus": [
+                {
+                    "index": index,
+                    "name": torch.cuda.get_device_name(index),
+                    "capability": torch.cuda.get_device_capability(index),
+                    "total_memory_bytes": torch.cuda.get_device_properties(index).total_memory,
+                }
+                for index in range(torch.cuda.device_count())
+            ],
+        },
+    }
+    if error is not None:
+        metadata["error"] = error
+    metadata_path = os.path.join(args.ckpt_dir, "run_metadata.json")
+    temporary_path = metadata_path + ".tmp"
+    with open(temporary_path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2, ensure_ascii=False)
+    os.replace(temporary_path, metadata_path)
+
+
 def train(args):
-    set_seed(1)
-    train_dataloader, val_dataloader, stats = load_data(args)
+    os.makedirs(args.ckpt_dir, exist_ok=True)
+    started_monotonic = time.monotonic()
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    write_run_metadata(args, started_at, started_monotonic, "running")
 
-    # save dataset stats
-    if not os.path.isdir(args.ckpt_dir):
-        os.makedirs(args.ckpt_dir)
-    stats_path = os.path.join(args.ckpt_dir, args.ckpt_stats_name)
-    with open(stats_path, 'wb') as f:
-        pickle.dump(stats, f)
+    try:
+        set_seed(1)
+        train_dataloader, val_dataloader, stats = load_data(args)
 
-    best_ckpt_info = train_process(args, train_dataloader, val_dataloader)
-    best_epoch, min_val_loss, best_state_dict = best_ckpt_info
+        # save dataset stats
+        stats_path = os.path.join(args.ckpt_dir, args.ckpt_stats_name)
+        with open(stats_path, 'wb') as f:
+            pickle.dump(stats, f)
 
-    # save best checkpoint
-    ckpt_path = os.path.join(args.ckpt_dir, args.ckpt_name)
-    torch.save(best_state_dict, ckpt_path)
-    print(f'Best ckpt, val loss {min_val_loss:.6f} @ epoch{best_epoch}')
+        best_ckpt_info = train_process(args, train_dataloader, val_dataloader)
+        best_epoch, min_val_loss, best_state_dict = best_ckpt_info
+
+        # save best checkpoint
+        ckpt_path = os.path.join(args.ckpt_dir, args.ckpt_name)
+        torch.save(best_state_dict, ckpt_path)
+        print(f'Best ckpt, val loss {min_val_loss:.6f} @ epoch{best_epoch}')
+    except BaseException as error:
+        write_run_metadata(
+            args,
+            started_at,
+            started_monotonic,
+            "failed",
+            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            error={"type": type(error).__name__, "message": str(error)},
+        )
+        raise
+    else:
+        write_run_metadata(
+            args,
+            started_at,
+            started_monotonic,
+            "completed",
+            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            best_epoch=best_epoch,
+            best_loss=float(min_val_loss),
+        )
 
 
 def make_policy(args):
@@ -373,4 +451,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

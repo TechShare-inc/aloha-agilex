@@ -11,9 +11,9 @@ import sys
 import cv2
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from builtin_interfaces.msg import Time
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from sensor_msgs.msg import JointState
@@ -27,6 +27,14 @@ import time
 
 HEARTBEAT_TIMEOUT = 3.0  # seconds, measured on the IK host
 FEEDBACK_MAX_AGE = 0.25
+JOINT_LIMITS_RAD = (
+    (-154.0 / 180.0 * math.pi, 154.0 / 180.0 * math.pi),
+    (0.0, 195.0 / 180.0 * math.pi),
+    (-175.0 / 180.0 * math.pi, 0.0),
+    (-102.0 / 180.0 * math.pi, 102.0 / 180.0 * math.pi),
+    (-75.0 / 180.0 * math.pi, 75.0 / 180.0 * math.pi),
+    (-120.0 / 180.0 * math.pi, 120.0 / 180.0 * math.pi),
+)
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
@@ -139,7 +147,7 @@ class Arm_IK:
 
         # # Initialize the Meshcat visualizer  for visualization
         self.vis = MeshcatVisualizer(self.reduced_robot.model, self.reduced_robot.collision_model, self.reduced_robot.visual_model)
-        self.vis.initViewer(open=True)
+        self.vis.initViewer(open=False)
         self.vis.loadViewerModel("pinocchio")
         self.vis.displayFrames(True, frame_ids=[113, 114], axis_length=0.15, axis_width=5)
         self.vis.viewer["pinocchio"].set_property("visible", False)
@@ -326,7 +334,9 @@ class RosOperator(Node):
         self.gripper_width = None
         self.joint_feedback_time = self.gripper_feedback_time = -math.inf
         self.hold_pending = False
+        self.home_active = False
         self.publish_thread = None
+        self.home_thread = None
         self.sol_q = None
         self.msg = None
         self.xyzrpy = None
@@ -363,7 +373,7 @@ class RosOperator(Node):
     def set_inference_enabled(self, request, response):
         with self.publish_lock:
             if request.data:
-                if self.inference_enabled or self.hold_pending:
+                if self.inference_enabled or self.hold_pending or self.home_active:
                     response.message = 'An inference session or hold is already active'
                     return response
                 if time.monotonic() - min(self.joint_feedback_time, self.gripper_feedback_time) > FEEDBACK_MAX_AGE:
@@ -373,11 +383,72 @@ class RosOperator(Node):
                 self.session_stamp = self.get_clock().now().nanoseconds
                 self.inference_enabled = True
                 self.heartbeat_deadline = time.monotonic() + HEARTBEAT_TIMEOUT
-            elif self.inference_enabled:
+            elif self.inference_enabled or self.home_active:
+                self.home_active = False
                 self._hold_locked()
             response.success = not self.hold_pending
             response.message = 'OK' if response.success else 'Stopped issuing targets; waiting for fresh feedback to hold'
         return response
+
+    def return_home(self, request, response):
+        del request
+        with self.publish_lock:
+            if self.home_active:
+                response.success = False
+                response.message = 'Initial-pose return is already active'
+                return response
+            if (
+                self.arm_joint_state is None
+                or self.gripper_width is None
+                or time.monotonic() - min(
+                    self.joint_feedback_time, self.gripper_feedback_time
+                ) > FEEDBACK_MAX_AGE
+            ):
+                response.success = False
+                response.message = 'Fresh Piper joint angles and Pika gripper width required'
+                return response
+            self.inference_enabled = False
+            self.home_active = True
+            self.msg = self.sol_q = self.xyzrpy = None
+            self.last_ctrl_arm_joint_state = None
+            self.hold_pending = False
+            start = self.arm_joint_state.copy()
+            gripper = self.gripper_width
+        self.home_thread = threading.Thread(
+            target=self._return_home_thread,
+            args=(start, gripper),
+            daemon=True,
+        )
+        self.home_thread.start()
+        response.success = True
+        response.message = 'Returning Piper to configured initial joints'
+        return response
+
+    def _return_home_thread(self, start, gripper):
+        target = np.asarray(self.args.initial_joint, dtype=float)
+        max_step = 1.0 / 180.0 * math.pi
+        steps = max(1, int(math.ceil(np.max(np.abs(target - start)) / max_step)))
+        for value in np.linspace(start, target, steps + 1)[1:]:
+            with self.publish_lock:
+                if not self.home_active or self.inference_enabled:
+                    return
+                self.arm_joint_state_ctrl(np.r_[value, gripper])
+            time.sleep(1 / 100)
+        with self.publish_lock:
+            if self.home_active:
+                self.home_active = False
+                self.hold_pending = False
+
+    def publish_status(self):
+        if self.home_active:
+            mode = 'returning-home'
+        elif self.inference_enabled:
+            mode = 'inference'
+        elif self.hold_pending:
+            mode = 'waiting-for-feedback'
+        else:
+            mode = 'stopped' if self.inference_enabled is False else 'ready'
+        self.status_publisher.publish(String(data=mode))
 
     def heartbeat_callback(self, msg):
         stamp = rclpy.time.Time.from_msg(msg).nanoseconds
@@ -614,6 +685,9 @@ class RosOperator(Node):
         self.arm_joint_state_subscriber = self.create_subscription(JointState, f'/joint_states_single{self.args.index_name}', self.arm_joint_state_callback, 1, callback_group=control_group)
         self.create_subscription(JointState, '/gripper/joint_state', self.gripper_callback, 1, callback_group=control_group)
         self.create_service(SetBool, '~/inference_enabled', self.set_inference_enabled, callback_group=control_group)
+        self.create_service(Trigger, '~/return_home', self.return_home, callback_group=control_group)
+        self.status_publisher = self.create_publisher(String, f'/piper_IK{self.args.index_name}/status', 1)
+        self.create_timer(0.2, self.publish_status)
         self.create_subscription(Time, '~/inference_heartbeat', self.heartbeat_callback, 1, callback_group=control_group)
         self.create_subscription(JointState, f'/joint_states{self.args.index_name}/inference_target', self.inference_joint_callback, 1, callback_group=control_group)
         self.arm_joint_state_publisher = self.create_publisher(JointState, f'/joint_states{self.args.index_name}', 1)
@@ -638,6 +712,9 @@ def get_arguments():
                         default=False, required=False)
     parser.add_argument('--index_name', action='store', type=str, help='index_name',
                         default="", required=False)
+    parser.add_argument('--initial_joint', type=float, nargs=6,
+                        default=[0.0] * 6, metavar=('J1', 'J2', 'J3', 'J4', 'J5', 'J6'),
+                        help='Initial Piper joint angles in radians for return-home')
     parser.add_argument('--gripper_xyzrpy', action='store', nargs='+', type=float, help='gripper_xyzrpy',
                         default=[0.19, 0, 0, 0, 0, 0], required=False)
     # args = parser.parse_args()
@@ -647,6 +724,13 @@ def get_arguments():
 
 def main():
     args = get_arguments()
+    for index, (value, (lower, upper)) in enumerate(
+        zip(args.initial_joint, JOINT_LIMITS_RAD), start=1
+    ):
+        if not lower <= value <= upper:
+            raise SystemExit(
+                f"J{index} is out of range: {math.degrees(value):g} degrees"
+            )
     rclpy.init()
     ros_operator = RosOperator(args)
     rclpy.spin(ros_operator, executor=MultiThreadedExecutor(num_threads=2))

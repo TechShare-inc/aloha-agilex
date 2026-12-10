@@ -20,6 +20,7 @@ from rclpy.signals import SignalHandlerOptions
 from std_srvs.srv import SetBool
 from builtin_interfaces.msg import Time
 from std_msgs.msg import Header, String
+from std_srvs.srv import Trigger
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import JointState, Image, CameraInfo
 from nav_msgs.msg import Odometry
@@ -688,11 +689,43 @@ class RosOperator(Node):
         self.motion_lock = threading.Lock()
         self.motion_requested = False
         self.motion_active = False
+        self.prepare_requested = threading.Event()
+        self.start_requested = threading.Event()
+        self.phase = 'waiting-prepare'
         self.ik_control = self.create_client(SetBool, '/piper_IK/inference_enabled')
         self.heartbeat = self.create_publisher(Time, '/piper_IK/inference_heartbeat', 1)
+        self.phase_publisher = self.create_publisher(String, '~/phase', 1)
+        self.create_service(Trigger, '~/prepare', self.request_prepare)
+        self.create_service(Trigger, '~/start', self.request_start)
+        self.create_timer(0.2, self.publish_phase)
         self.model_inference_thread = threading.Thread(target=self.model_inference, daemon=True)
         self.create_timer(0.05, self.send_heartbeat)
         self.model_inference_thread.start()
+
+    def publish_phase(self):
+        self.phase_publisher.publish(String(data=self.phase))
+
+    def request_prepare(self, request, response):
+        del request
+        if self.phase not in ('waiting-prepare', 'ready', 'stopped'):
+            response.success = False
+            response.message = f'Cannot move now while phase is {self.phase}'
+            return response
+        self.prepare_requested.set()
+        response.success = True
+        response.message = 'Initial-pose move requested'
+        return response
+
+    def request_start(self, request, response):
+        del request
+        if self.phase != 'ready':
+            response.success = False
+            response.message = 'Move to the initial pose first'
+            return response
+        self.start_requested.set()
+        response.success = True
+        response.message = 'Inference start requested'
+        return response
 
     def send_heartbeat(self):
         if self.motion_active and not self.stopping.is_set() and self.model_inference_thread.is_alive():
@@ -821,7 +854,12 @@ class RosOperator(Node):
                     # print("inference_status:", inference_status, pre_inference_status)
                     if inference_status == -1:
                         if len(self.args.ckpt_dir) == 1:
-                            input("Press Enter to move to the initial joint configuration: ")
+                            self.phase = 'waiting-prepare'
+                            while not self.prepare_requested.wait(0.1):
+                                if not rclpy.ok() or self.stopping.is_set():
+                                    return
+                            self.prepare_requested.clear()
+                            self.phase = 'moving-initial'
                             if not self.gripper_feedback:
                                 print("Waiting for gripper width on /gripper/joint_state")
                             while not self.gripper_feedback:
@@ -831,8 +869,16 @@ class RosOperator(Node):
                             gripper_width = self.gripper_feedback[-1].position[0]
                             if not self.begin_motion():
                                 return
-                            self.arm_joint_state_ctrl([[*self.args.initial_joint, gripper_width]])
-                            input("Press Enter to start inference from the current pose: ")
+                            self.arm_joint_state_ctrl_linear_interpolation(
+                                [[*self.args.initial_joint, gripper_width]],
+                                calc_step=True,
+                            )
+                            self.phase = 'ready'
+                            while not self.start_requested.wait(0.1):
+                                if not rclpy.ok() or self.stopping.is_set():
+                                    return
+                            self.start_requested.clear()
+                            self.phase = 'inference'
                             pre_inference_status = -1
                             self.set_inference_status(0)
                             continue
@@ -1657,8 +1703,8 @@ def get_arguments():
     parser.add_argument('--arm_joint_state_names', action='store', type=str, help='arm_joint_state_names',
                         default=['piper'],
                         required=False)
-    parser.add_argument('--arm_joint_state_topics', action='store', type=str, help='arm_joint_state_topics',
-                        default=['/joint_states_gripper'],
+    parser.add_argument('--arm_joint_state_topics', nargs='+', action='store', type=str, help='arm_joint_state_topics',
+                        default=['/joint_states_single_gripper'],
                         required=False)
     parser.add_argument('--arm_end_pose_names', action='store', type=str, help='arm_end_pose_names',
                         default=['piper'],
