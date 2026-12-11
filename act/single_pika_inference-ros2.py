@@ -15,6 +15,7 @@ from policy import ACTPolicy, DiffusionPolicy, RTPolicy
 from collections import deque
 from transformers import BertTokenizer, BertModel
 import rclpy
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from std_srvs.srv import SetBool
@@ -27,6 +28,7 @@ from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
 from cv_bridge import CvBridge
 import threading
+import time
 from torchvision import transforms
 import cv2
 # from aloha_msgs.srv import StatusSrv, StatusSrvRequest, StatusSrvResponse
@@ -52,6 +54,35 @@ pre_instruction = ""
 pre_instruction_attention_vector = None
 pre_instruction_input_ids = None
 pre_instruction_attention_mask = None
+
+
+class CartesianTargetFilter:
+    def __init__(self, window_seconds, jump_limit_metres):
+        self.window_seconds = window_seconds
+        self.jump_limit_metres = jump_limit_metres
+        self.samples = deque()
+
+    def reset(self):
+        self.samples.clear()
+
+    def update(self, target_poses, measured_poses, timestamp):
+        target = np.asarray(target_poses, dtype=float)
+        measured = np.asarray(measured_poses, dtype=float)[:, :3]
+        positions = target[:, :3]
+        if not np.isfinite(target).all() or not np.isfinite(measured).all():
+            return None
+        while self.samples and timestamp - self.samples[0][0] > self.window_seconds:
+            self.samples.popleft()
+        previous = self.samples[-1][1] if self.samples else measured
+        distances = np.linalg.norm(positions - previous, axis=1)
+        if np.any(distances >= self.jump_limit_metres - 1e-9):
+            return None
+        if not self.samples:
+            self.samples.append((timestamp, measured.copy()))
+        self.samples.append((timestamp, positions.copy()))
+        filtered = target.copy()
+        filtered[:, :3] = np.mean([sample for _, sample in self.samples], axis=0)
+        return filtered
 
 
 class BlockingDeque:
@@ -394,6 +425,27 @@ def point_cloud_to_numpy(point_cloud):
     return pc_array
 
 
+def _pika_gripper_half_width(encoder_angle):
+    # Same linkage geometry as serial_gripper_imu.cpp::getDistance.
+    link_angle = np.deg2rad(180.0 - 43.99) - encoder_angle
+    height = 0.0325 * np.sin(link_angle) - 0.01456
+    return np.sqrt(0.058**2 - height**2) + 0.0325 * np.cos(link_angle)
+
+
+def pika_encoder_angle_to_width(encoder_angle):
+    angle = np.where(np.isfinite(encoder_angle), np.clip(encoder_angle, 0.0, 1.67), np.nan)
+    return 2 * (_pika_gripper_half_width(angle) - _pika_gripper_half_width(0.0))
+
+
+# The linkage mapping is monotonic over the serial driver's encoder range.
+_PIKA_ENCODER_ANGLES = np.linspace(0.0, 1.67, 2049)
+_PIKA_GRIPPER_WIDTHS = pika_encoder_angle_to_width(_PIKA_ENCODER_ANGLES)
+
+
+def pika_width_to_encoder_angle(width):
+    return np.interp(width, _PIKA_GRIPPER_WIDTHS, _PIKA_ENCODER_ANGLES)
+
+
 def inference_process(args, stats, t, ros_operator, policy, tokenizer, encoder,
                       next_actions_joint_state=None, next_actions_end_pose=None, next_actions_robot_base=None):
     global inference_lock
@@ -408,7 +460,7 @@ def inference_process(args, stats, t, ros_operator, policy, tokenizer, encoder,
 
     (instruction,
      camera_colors, camera_depths, camera_point_clouds,
-     arm_joint_states, arm_end_poses,  robot_base_vels, last_ctrl_arm_end_poses) = ros_operator.get_frame()
+     arm_joint_states, arm_end_poses, robot_base_vels) = ros_operator.get_frame()
 
     camera_color = None
     camera_color_dict = dict()
@@ -479,6 +531,9 @@ def inference_process(args, stats, t, ros_operator, policy, tokenizer, encoder,
             axis=0)[np.newaxis, :] for i in range(args.obs_history_num)]
         qpos_end_pose = np.concatenate(qpos_end_pose, axis=0)
         if args.use_arm_end_pose_incre:
+            # Incremental pose models train on encoderAngle. FK reports width in metres.
+            grasp = qpos_end_pose[:, args.arm_end_pose_dim - 1::args.arm_end_pose_dim]
+            grasp[:] = pika_width_to_encoder_angle(grasp)
             for i in range(qpos_end_pose.shape[0]):
                 for j in range(len(args.arm_end_pose_names)):
                     world_base_matrix = create_transformation_matrix(args.arm_base_link_in_world[j][0], args.arm_base_link_in_world[j][1], args.arm_base_link_in_world[j][2],
@@ -594,9 +649,12 @@ def inference_process(args, stats, t, ros_operator, policy, tokenizer, encoder,
             end_pose_incre = post_process(stats, "end_pose", args.qpos_norm_mode, is_action=True, data=all_actions.cpu().detach().numpy())
         all_actions = []
         for i in range(len(args.arm_end_pose_names)):
-            # arm_base_end_pose = [arm_end_poses[-1][i].pose.position.x, arm_end_poses[-1][i].pose.position.y, arm_end_poses[-1][i].pose.position.z, arm_end_poses[-1][i].pose.orientation.x, arm_end_poses[-1][i].pose.orientation.y, arm_end_poses[-1][i].pose.orientation.z]
-            # all_actions.append(decode_pose_by_incre(arm_base_end_pose, end_pose_incre[0][:, i*args.arm_end_pose_dim:(i+1)*args.arm_end_pose_dim], args.arm_end_pose_incre_mode))
-            all_actions.append(decode_pose_by_incre(last_ctrl_arm_end_poses[-1][i], end_pose_incre[0][:, i*args.arm_end_pose_dim:(i+1)*args.arm_end_pose_dim], args.arm_end_pose_incre_mode))
+            # Anchor the action chunk to the same measured FK pose used
+            # for this observation, even when the previous command failed.
+            base_pose = pose_components(arm_end_poses[-1][i].pose)
+            start = i * args.arm_end_pose_dim
+            increments = end_pose_incre[0, :, start:start + args.arm_end_pose_dim]
+            all_actions.append(decode_pose_by_incre(base_pose, increments, args.arm_end_pose_incre_mode))
         all_actions = np.concatenate(all_actions, axis=-1)
     inference_lock.acquire()
     if args.use_arm_end_pose_incre:
@@ -606,6 +664,11 @@ def inference_process(args, stats, t, ros_operator, policy, tokenizer, encoder,
     inference_category = int(category.cpu().detach().numpy().item()) if category is not None else category
     inference_timestep = t
     inference_lock.release()
+
+
+def pose_components(pose):
+    pos, rot = pose.position, pose.orientation
+    return [pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w]
 
 
 class RosOperator(Node):
@@ -662,6 +725,7 @@ class RosOperator(Node):
         # The IK node is the sole writer to the driver for both stages (including homing).
         self.arm_joint_state_ctrl_publisher = [self.create_publisher(JointState, topic + '/inference_target', 1) for topic in joint_ctrl_topics]
         self.arm_end_pose_ctrl_publisher = [self.create_publisher(PoseStamped, self.args.arm_end_pose_ctrl_topics[i], 10) for i in range(len(self.args.arm_end_pose_ctrl_topics))]
+        self.raw_end_pose_publisher = self.create_publisher(PoseStamped, '~/raw_end_pose_target', 10)
         self.robot_base_vel_ctrl_publisher = self.create_publisher(Twist, self.args.robot_base_vel_ctrl_topic, 10)
 
         # self.inference_status_service = self.create_service(StatusSrv, self.args.aloha_inference_status_service, self.change_inference_status)
@@ -679,17 +743,24 @@ class RosOperator(Node):
 
         self.arm_end_pose_ctrl_thread = None
         self.pose_tick = threading.Event()
+        self.cartesian_target_filter = (
+            CartesianTargetFilter(args.pose_smoothing_window, args.pose_jump_limit)
+            if args.pose_smoothing_window > 0 else None
+        )
         self.arm_end_pose_ctrl_thread_return_lock = threading.Lock()
         self.arm_end_pose_ctrl_thread_return_lock.acquire()
 
-        self.last_ctrl_arm_end_poses = []
         self.arm_end_pose_ctrl_history_list = []
 
         self.stopping = threading.Event()
         self.motion_lock = threading.Lock()
         self.motion_requested = False
         self.motion_active = False
-        self.prepare_requested = threading.Event()
+        self.ik_accepting_targets = False
+        home_group = ReentrantCallbackGroup()
+        self.home_client = self.create_client(Trigger, '/piper_IK/return_home', callback_group=home_group)
+        self.home_start = self.create_client(Trigger, '/piper_IK/start_from_home', callback_group=home_group)
+        self.create_subscription(String, '/piper_IK/status', self.home_status_callback, 1)
         self.start_requested = threading.Event()
         self.phase = 'waiting-prepare'
         self.ik_control = self.create_client(SetBool, '/piper_IK/inference_enabled')
@@ -705,27 +776,30 @@ class RosOperator(Node):
     def publish_phase(self):
         self.phase_publisher.publish(String(data=self.phase))
 
-    def request_prepare(self, request, response):
-        del request
-        if self.phase not in ('waiting-prepare', 'ready', 'stopped'):
-            response.success = False
-            response.message = f'Cannot move now while phase is {self.phase}'
-            return response
-        self.prepare_requested.set()
-        response.success = True
-        response.message = 'Initial-pose move requested'
-        return response
+    def home_status_callback(self, msg):
+        self.ik_accepting_targets = msg.data in ('inference', 'floor-limited')
+        if self.phase != 'inference':
+            self.phase = {'at-home': 'ready', 'returning-home': 'moving-initial'}.get(msg.data, 'waiting-prepare')
 
-    def request_start(self, request, response):
-        del request
-        if self.phase != 'ready':
-            response.success = False
+    async def request_prepare(self, request, response):
+        if not self.home_client.service_is_ready():
+            response.message = 'IK home service unavailable'
+            return response
+        reply = await self.home_client.call_async(request)
+        if reply.success:
+            self.motion_requested = True
+        return reply
+
+    async def request_start(self, request, response):
+        if self.phase != 'ready' or not self.home_start.service_is_ready():
             response.message = 'Move to the initial pose first'
             return response
-        self.start_requested.set()
-        response.success = True
-        response.message = 'Inference start requested'
-        return response
+        reply = await self.home_start.call_async(request)
+        if reply.success:
+            self.motion_requested = self.motion_active = True
+            self.phase = 'inference'
+            self.start_requested.set()
+        return reply
 
     def send_heartbeat(self):
         if self.motion_active and not self.stopping.is_set() and self.model_inference_thread.is_alive():
@@ -850,30 +924,13 @@ class RosOperator(Node):
                     all_time_actions = np.zeros([self.args.max_publish_step, self.args.max_publish_step + self.args.chunk_size, state_dim])
 
                 while t < self.args.max_publish_step and rclpy.ok() and not self.stopping.is_set():
+                    if self.phase == 'inference' and not self.ik_accepting_targets:
+                        ctrl_rate.sleep()
+                        continue
                     inference_status = self.get_inference_status()
                     # print("inference_status:", inference_status, pre_inference_status)
                     if inference_status == -1:
                         if len(self.args.ckpt_dir) == 1:
-                            self.phase = 'waiting-prepare'
-                            while not self.prepare_requested.wait(0.1):
-                                if not rclpy.ok() or self.stopping.is_set():
-                                    return
-                            self.prepare_requested.clear()
-                            self.phase = 'moving-initial'
-                            if not self.gripper_feedback:
-                                print("Waiting for gripper width on /gripper/joint_state")
-                            while not self.gripper_feedback:
-                                if not rclpy.ok():
-                                    return
-                                ctrl_rate.sleep()
-                            gripper_width = self.gripper_feedback[-1].position[0]
-                            if not self.begin_motion():
-                                return
-                            self.arm_joint_state_ctrl_linear_interpolation(
-                                [[*self.args.initial_joint, gripper_width]],
-                                calc_step=True,
-                            )
-                            self.phase = 'ready'
                             while not self.start_requested.wait(0.1):
                                 if not rclpy.ok() or self.stopping.is_set():
                                     return
@@ -892,14 +949,6 @@ class RosOperator(Node):
                         if pre_inference_status != inference_status:
                             if not self.begin_motion():
                                 return
-                            if self.args.use_arm_end_pose > 1:
-                                start_poses = []
-                                for pose_queue in self.arm_end_pose_deques:
-                                    pose = pose_queue.right().pose
-                                    start_poses.append([pose.position.x, pose.position.y, pose.position.z,
-                                                        pose.orientation.x, pose.orientation.y, pose.orientation.z,
-                                                        pose.orientation.w])
-                                self.last_ctrl_arm_end_poses = [start_poses]
                             if self.args.use_robot_base > 1:
                                 self.robot_base_vel_ctrl(robot_base_vel1)
                             pre_inference_status = inference_status
@@ -1011,7 +1060,13 @@ class RosOperator(Node):
                         if self.args.use_arm_end_pose > 1:
                             action_end_pose = raw_action[:self.args.arm_end_pose_dim * len(self.args.arm_end_pose_names)]
                             raw_action = raw_action[self.args.arm_end_pose_dim * len(self.args.arm_end_pose_names):]
-                            if not self.args.use_arm_end_pose_incre:
+                            if self.args.use_arm_end_pose_incre:
+                                # Keep model action chunks in encoder units. Convert only
+                                # the command passed to the ROS interpolation/publisher.
+                                action_end_pose = action_end_pose.copy()
+                                grasp = action_end_pose[self.args.arm_end_pose_dim - 1::self.args.arm_end_pose_dim]
+                                grasp[:] = pika_encoder_angle_to_width(grasp)
+                            else:
                                 action_end_pose = post_process(stats, "end_pose", self.args.qpos_norm_mode, is_action=True, data=action_end_pose)
                             action_end_pose = [action_end_pose[i * self.args.arm_end_pose_dim:(i + 1) * self.args.arm_end_pose_dim] for i in range(len(self.args.arm_end_pose_names))]
                             self.arm_end_pose_ctrl_linear_interpolation_thread(action_end_pose, self.args.blocking_publish, calc_step=False)
@@ -1329,51 +1384,58 @@ class RosOperator(Node):
         if block:
             self.arm_joint_state_ctrl_thread.join()
 
+    @staticmethod
+    def end_pose_message(end_pose, stamp, gripper_offset=0.0):
+        x, y, z, roll, pitch, yaw, width = map(float, end_pose[:7])
+        msg = PoseStamped()
+        msg.header.frame_id = "map"
+        msg.header.stamp = stamp
+        msg.pose.position.x = x
+        msg.pose.position.y = y
+        msg.pose.position.z = z
+        msg.pose.orientation.x = roll
+        msg.pose.orientation.y = pitch
+        msg.pose.orientation.z = yaw
+        msg.pose.orientation.w = width + gripper_offset
+        return msg
+
     def arm_end_pose_ctrl(self, end_poses):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or (self.phase == 'inference' and not self.ik_accepting_targets):
             return
-        # print("left:", left)
-        # print("right:", right)
-        end_pose_msg = PoseStamped()
-        end_pose_msg.header = Header()
-        end_pose_msg.header.frame_id = "map"
-        end_pose_msg.header.stamp = self.get_clock().now().to_msg()
-        self.last_ctrl_arm_end_poses.append(end_poses)
-        self.last_ctrl_arm_end_poses = self.last_ctrl_arm_end_poses[-self.args.obs_history_num:]
-        for i in range(len(end_poses)):
-            end_pose_msg.pose.position.x = end_poses[i][0]
-            end_pose_msg.pose.position.y = end_poses[i][1]
-            end_pose_msg.pose.position.z = end_poses[i][2]
-            # q = quaternion_from_euler(end_poses[i][3], end_poses[i][4], end_poses[i][5])
-            # end_pose_msg.pose.orientation.x = q[0]
-            # end_pose_msg.pose.orientation.y = q[1]
-            # end_pose_msg.pose.orientation.z = q[2]
-            # end_pose_msg.pose.orientation.w = q[3]
-            end_pose_msg.pose.orientation.x = end_poses[i][3]
-            end_pose_msg.pose.orientation.y = end_poses[i][4]
-            end_pose_msg.pose.orientation.z = end_poses[i][5]
-            end_pose_msg.pose.orientation.w = end_poses[i][6]
-            end_pose_msg.pose.orientation.w += self.args.gripper_offset[i]
-            self.arm_end_pose_ctrl_publisher[i].publish(end_pose_msg)
+        stamp = self.get_clock().now().to_msg()
+        for i, pose in enumerate(end_poses):
+            msg = self.end_pose_message(pose, stamp, self.args.gripper_offset[i])
+            self.arm_end_pose_ctrl_publisher[i].publish(msg)
 
     def arm_end_pose_ctrl_linear_interpolation(self, end_poses, calc_step):
-        if len(self.last_ctrl_arm_end_poses) == 0:
-            poses = []
-            for queue in self.arm_end_pose_deques:
-                sample = queue.right(self.stopping)
-                if sample is None:
-                    return
-                pos, rot = sample.pose.position, sample.pose.orientation
-                poses.append([pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w])
-            last_ctrl_end_pose = np.concatenate(poses)
-        else:
-            last_ctrl_end_pose = np.concatenate(
-                [np.array(end_poses) for end_poses in self.last_ctrl_arm_end_poses[-1]], axis=0)
+        if not calc_step and len(end_poses) and not self.stopping.is_set():
+            stamp = self.get_clock().now().to_msg()
+            self.raw_end_pose_publisher.publish(self.end_pose_message(end_poses[0], stamp))
+        poses = []
+        for queue in self.arm_end_pose_deques:
+            sample = queue.right(self.stopping)
+            if sample is None:
+                return
+            poses.append(pose_components(sample.pose))
+        measured_end_pose = np.concatenate(poses)
 
         hz = 200
+        filter_ = self.cartesian_target_filter
+        if filter_ is not None:
+            if calc_step:
+                filter_.reset()
+            else:
+                end_poses = filter_.update(end_poses, poses, time.monotonic())
+                if end_poses is None:
+                    self.get_logger().warning(
+                        "Ignored a Cartesian target with a position jump or invalid pose",
+                        throttle_duration_sec=1.0,
+                    )
+                    self.stopping.wait(10 / hz)
+                    return
         if calc_step:
             ctrl_end_pose = np.concatenate([np.array(end_pose) for end_pose in end_poses], axis=0)
-            end_pose_diff = ctrl_end_pose - last_ctrl_end_pose
+            end_pose_diff = ctrl_end_pose - measured_end_pose
 
             step_position = int(max([max(abs(end_pose_diff[i*self.args.arm_end_pose_dim: i*self.args.arm_end_pose_dim+3]) / np.array(self.args.arm_steps_length[:3])) for i in range(len(self.args.arm_end_pose_names))]))
             step_grasp = int(max([abs(end_pose_diff[(i+1)*self.args.arm_end_pose_dim-1]) / np.array(self.args.arm_steps_length[self.args.arm_end_pose_dim-1]) for i in range(len(self.args.arm_end_pose_names))]))
@@ -1385,10 +1447,10 @@ class RosOperator(Node):
         for i in range(len(self.args.arm_end_pose_names)):
             ctrl_end_pose_xyzg = [end_poses[i][0], end_poses[i][1], end_poses[i][2], end_poses[i][6]]
             ctrl_end_pose_xyzw = quaternion_from_euler(end_poses[i][3], end_poses[i][4], end_poses[i][5])
-            last_ctrl_end_pose_xyzg = [last_ctrl_end_pose[i*self.args.arm_end_pose_dim+0], last_ctrl_end_pose[i*self.args.arm_end_pose_dim+1], last_ctrl_end_pose[i*self.args.arm_end_pose_dim+2], last_ctrl_end_pose[i*self.args.arm_end_pose_dim+6]]
-            last_ctrl_end_pose_xyzw = quaternion_from_euler(last_ctrl_end_pose[i*self.args.arm_end_pose_dim+3], last_ctrl_end_pose[i*self.args.arm_end_pose_dim+4], last_ctrl_end_pose[i*self.args.arm_end_pose_dim+5])
-            traj_xyzg = np.linspace(last_ctrl_end_pose_xyzg, ctrl_end_pose_xyzg, step + 1)[1:]
-            traj_xyzw = [geometric_slerp(np.array(last_ctrl_end_pose_xyzw), np.array(ctrl_end_pose_xyzw), (j+1) / step) for j in range(step)]
+            measured_end_pose_xyzg = [measured_end_pose[i*self.args.arm_end_pose_dim+0], measured_end_pose[i*self.args.arm_end_pose_dim+1], measured_end_pose[i*self.args.arm_end_pose_dim+2], measured_end_pose[i*self.args.arm_end_pose_dim+6]]
+            measured_end_pose_xyzw = quaternion_from_euler(measured_end_pose[i*self.args.arm_end_pose_dim+3], measured_end_pose[i*self.args.arm_end_pose_dim+4], measured_end_pose[i*self.args.arm_end_pose_dim+5])
+            traj_xyzg = np.linspace(measured_end_pose_xyzg, ctrl_end_pose_xyzg, step + 1)[1:]
+            traj_xyzw = [geometric_slerp(np.array(measured_end_pose_xyzw), np.array(ctrl_end_pose_xyzw), (j+1) / step) for j in range(step)]
             ctrl_traj_xyzg.append(traj_xyzg)
             ctrl_traj_xyzw.append(traj_xyzw)
         with self.motion_lock:
@@ -1574,7 +1636,7 @@ class RosOperator(Node):
         return (self.instruction,
                 self.camera_color_history_list, self.camera_depth_history_list, self.camera_point_cloud_history_list,
                 self.arm_joint_state_history_list, self.arm_end_pose_history_list,
-                self.robot_base_vel_history_list, self.last_ctrl_arm_end_poses)
+                self.robot_base_vel_history_list)
 
     def check_frame(self):
         for i in range(len(self.args.camera_color_names)):
@@ -1661,7 +1723,7 @@ def get_arguments():
                         default="/instruction",
                         required=False)
 
-    parser.add_argument('--camera_color_names', action='store', type=str, help='camera_color_names',
+    parser.add_argument('--camera_color_names', action='store', nargs='+', type=str, help='camera_color_names',
                         default=['pikaDepthCamera', 'pikaFisheyeCamera'],
                         required=False)
     parser.add_argument('--camera_color_parent_frame_ids', action='store', type=str, help='camera_color_parent_frame_ids',
@@ -1809,7 +1871,15 @@ def get_arguments():
     parser.add_argument('--use_diffusion', action='store', type=bool, help='use_diffusion', default=False, required=False)
     parser.add_argument('--use_rdt', action='store', type=bool, help='use_rdt', default=False, required=False)
 
+    parser.add_argument('--pose-smoothing-window', type=float, default=0.0,
+                        help='Cartesian moving-average window in seconds, zero disables filtering')
+    parser.add_argument('--pose-jump-limit', type=float, default=0.05,
+                        help='Reject Cartesian position jumps at or above this distance in metres')
     args = parser.parse_args()
+    if not math.isfinite(args.pose_smoothing_window) or args.pose_smoothing_window < 0:
+        parser.error('--pose-smoothing-window must be finite and nonnegative')
+    if not math.isfinite(args.pose_jump_limit) or args.pose_jump_limit <= 0:
+        parser.error('--pose-jump-limit must be finite and positive')
     return args
 
 
